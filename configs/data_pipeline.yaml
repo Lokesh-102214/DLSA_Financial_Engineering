@@ -1,0 +1,55 @@
+# DLSA India Data Pipeline Configuration (100% Free Official NSE + IIMA)
+
+paths:
+  raw_dir: "dataset/raw"
+  interim_dir: "dataset/interim"
+  processed_dir: "dataset/processed"
+  logs_dir: "dataset/logs"
+
+sample:
+  start_date: "2000-01-01"
+  end_date: "2025-12-31"
+  first_oos_year: 2005
+
+iima:
+  index_url: "https://faculty.iima.ac.in/~iffm/Indian-Fama-French-Momentum/"
+  prefer_survivorship_adjusted: true
+  # Fallback filename pattern if scraping index fails
+  fallback_url: "https://faculty.iima.ac.in/~iffm/Indian-Fama-French-Momentum/DATA/2025-12_FourFactors_and_Market_Returns_Daily_SurvivorshipBiasAdjusted.csv"
+
+nse:
+  base_url: "https://www.nseindia.com"
+  archives_url: "https://nsearchives.nseindia.com"
+  udiff_transition_date: "2024-07-08"
+  allowed_series: ["EQ", "BE"]
+  fo_instrument_types_legacy: ["FUTSTK"]
+  fo_instrument_types_udiff: ["STF"]
+  download_workers: 4
+  request_delay_seconds: 0.15
+  timeout_seconds: 20
+  max_retries: 4
+  corp_actions_chunk_days: 90
+  fetch_sec_list: true
+  fetch_index_close: true
+  fetch_pr_mcap: false   # Set true to also archive PR zips (MCAP only available in recent years)
+
+universe_filters:
+  min_listing_days: 90         # >= 60 (residual window) + 30 (lookback L)
+  min_price_inr: 10.0          # Lagged close price floor (INR)
+  liquidity_window_days: 20    # Rolling median traded value window (strictly lagged t-1)
+  min_median_traded_val_inr: 1000000.0  # 10 Lakh INR daily median traded value floor
+  top_k_cuts: [300, 500, 1000] # Cross-sectional universe sizes (Slide 16)
+  circuit_band_pct_tol: 0.002  # Tolerance for detecting price-band lock when High == Low == Close
+  outlier_return_threshold: 0.25 # Flag |ret| > 25% for corporate-action audit before winsorisation
+  winsor_limits: [-0.25, 0.25] # Post-audit winsorisation bounds
+
+india_cost_schedule:
+  # Approximate realistic India one-way cost components (in bps) for Slide 12 scenario
+  brokerage_bps: 1.0
+  stt_delivery_bps: 10.0       # Equity delivery STT (10 bps each side)
+  stt_intraday_sell_bps: 2.5   # Intraday / non-delivery sell-side proxy
+  stt_futures_sell_bps: 2.0    # Single-stock futures sell-side STT proxy
+  exchange_txn_bps: 0.32
+  stamp_duty_buy_bps: 1.5
+  sebi_turnover_bps: 0.01
+  gst_rate_on_services: 0.18
