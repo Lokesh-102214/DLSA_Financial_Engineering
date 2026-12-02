@@ -89,6 +89,10 @@ Full per-model diagnostics (`Ann Mean`, `Ann Vol`, `Max DD`, `Hit Rate`, `Turnov
 - [`reports/phase3_summary.md`](reports/phase3_summary.md) & [`reports/phase3_results.csv`](reports/phase3_results.csv)
 - [`reports/phase4_summary.md`](reports/phase4_summary.md) & [`reports/phase4_results.csv`](reports/phase4_results.csv)
 
+### Kaggle Notebooks (`GPU T4 x2`)
+- **Phase 3 (Fourier P3, FFN & CNN):** [`lopure/dlsa-india-phase3` (v8)](https://www.kaggle.com/code/lopure/dlsa-india-phase3)
+- **Phase 4 (Causal CNN + Transformer):** [`lopure/dlsa-india-phase4-v5` (v1)](https://www.kaggle.com/code/lopure/dlsa-india-phase4-v5)
+
 ### Leakage & Sanity Checks
 - **Phase 2** (`iima_4f + ou_stateful_threshold`, 5 shuffled-return permutations): mean Sharpe = **`-0.1446`**
 - **Phase 3** (`iima_4f + cnn train5bps`, 5 shuffled-return permutations): `0bps` = **`0.0078`**, `5bps` = **`-1.1311`**
