@@ -216,6 +216,59 @@ def compute_rolling_pca_residuals(
     return ResidualResult(eps_out, None, r2_out, out_valid)
 
 
+@torch.no_grad()
+def extract_pca_factor_returns(
+    ret_excess: np.ndarray,
+    valid_mask: np.ndarray,
+    n_components: int = 5,
+    window: int = 60,
+    min_obs: int = 45,
+    min_stocks: int = 20,
+    device: str | torch.device = "auto",
+) -> np.ndarray:
+    """Extract strictly OOS daily PCA eigenportfolio factor returns (T, n_components)."""
+    dev = _resolve_device(device)
+    T, N = ret_excess.shape
+    f_out = np.full((T, n_components), np.nan, dtype=np.float32)
+    if T <= window:
+        return f_out
+
+    m_np = (valid_mask & np.isfinite(ret_excess)).astype(np.float32)
+    y_np = np.where(m_np > 0.5, ret_excess, 0.0).astype(np.float32)
+    y_t = torch.from_numpy(y_np).to(dev)
+    m_t = torch.from_numpy(m_np).to(dev)
+
+    for t in range(window, T):
+        m_win = m_t[t - window : t]
+        y_win = y_t[t - window : t]
+        cnt = m_win.sum(dim=0)
+        eligible = (cnt >= min_obs) & (m_t[t] > 0.5)
+        if int(eligible.sum().item()) < max(min_stocks, n_components + 2):
+            continue
+
+        m_sub = m_win[:, eligible]
+        y_sub = y_win[:, eligible]
+        cnt_sub = cnt[eligible]
+        mean = (y_sub * m_sub).sum(dim=0) / cnt_sub
+        centered = (y_sub - mean.unsqueeze(0)) * m_sub
+        var = (centered ** 2).sum(dim=0) / (cnt_sub - 1.0).clamp(min=1.0)
+        std = torch.sqrt(var).clamp(min=1e-6)
+        Z_win = centered / std.unsqueeze(0)
+        r_cur = y_t[t, eligible] / std
+
+        gram = Z_win @ Z_win.T
+        eigvals, eigvecs_u = torch.linalg.eigh(gram)
+        top_idx = torch.argsort(eigvals, descending=True)[:n_components]
+        lam = eigvals[top_idx].clamp(min=1e-12)
+        U_k = eigvecs_u[:, top_idx]
+        V_k = (Z_win.T @ U_k) / torch.sqrt(lam).unsqueeze(0)
+        # Scale by 1 / sqrt(M) so eigenportfolio factor returns are O(daily return)
+        f_t = (V_k.T @ r_cur) / np.sqrt(float(Z_win.shape[1]))
+        f_out[t] = f_t.cpu().numpy()
+
+    return f_out
+
+
 def build_cumulative_paths_slice(
     residuals: np.ndarray,
     valid_mask: np.ndarray,

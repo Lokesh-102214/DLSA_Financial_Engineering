@@ -92,6 +92,33 @@ class CNNTransformerSignalModel(nn.Module):
         feat = torch.cat([h.mean(dim=1), h[:, -1, :], x_last * 20.0, x_std * 20.0], dim=-1)
         return self.head(feat).squeeze(-1)
 
+    def _encode_active_chunked(self, x_act: torch.Tensor, chunk_size: int = 32768) -> torch.Tensor:
+        """Chunk active-stock batch <= 32768 to stay within CUDA SDPA batch limits."""
+        if len(x_act) <= chunk_size:
+            return self._encode_active(x_act)
+        return torch.cat(
+            [self._encode_active(x_act[i : i + chunk_size]) for i in range(0, len(x_act), chunk_size)],
+            dim=0,
+        )
+
+    def forward_preextracted(
+        self,
+        x_act: torch.Tensor,
+        idx_act: torch.Tensor,
+        batch_size: int,
+        n_stocks: int,
+        chunk_size: int = 32768,
+    ) -> torch.Tensor:
+        """Fast GPU path on pre-centered, pre-filtered active sequences (K, C, L) -> (B, N)."""
+        if len(idx_act) == 0:
+            return x_act.new_zeros((batch_size, n_stocks), dtype=torch.float32)
+        out_act = self._encode_active_chunked(x_act, chunk_size=chunk_size)
+        return (
+            torch.zeros((batch_size * n_stocks,), dtype=out_act.dtype, device=out_act.device)
+            .index_add(0, idx_act, out_act)
+            .reshape(batch_size, n_stocks)
+        )
+
     def forward(self, paths: torch.Tensor, valid_mask: torch.Tensor | None = None) -> torch.Tensor:
         """Map (B, N, L) or (B, N, C, L) -> unnormalised signals (B, N) with strict masking."""
         if paths.dim() == 3:
@@ -106,13 +133,13 @@ class CNNTransformerSignalModel(nn.Module):
 
         B, N, C, L = x.shape
         if valid_mask is None:
-            return self._encode_active(x.reshape(B * N, C, L)).reshape(B, N)
+            return self._encode_active_chunked(x.reshape(B * N, C, L)).reshape(B, N)
 
         flat_m = valid_mask.reshape(-1)
         if not flat_m.any():
             return paths.new_zeros((B, N), dtype=torch.float32)
 
         x_act = x.reshape(B * N, C, L)[flat_m]
-        out_act = self._encode_active(x_act)
+        out_act = self._encode_active_chunked(x_act)
         raw = torch.zeros((B * N,), dtype=out_act.dtype, device=out_act.device).masked_scatter(flat_m, out_act)
         return raw.reshape(B, N)

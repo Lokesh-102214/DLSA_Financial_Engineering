@@ -1,6 +1,6 @@
 # Deep Learning Statistical Arbitrage — Indian Equities (NSE + IIMA)
 
-Implementation and empirical evaluation of **Deep Learning Statistical Arbitrage** (Guijarro-Ordóñez, Pelger & Zanotti, [`arXiv:2106.04028`](https://arxiv.org/abs/2106.04028)) on Indian equities from **2000–2025** (`in_top_1000` universe, OOS **2005–2025**), using an end-to-end point-in-time NSE + IIMA data pipeline and rolling GPU training up to **Phase 4 (Causal CNN + Transformer)**.
+Implementation and empirical evaluation of **Deep Learning Statistical Arbitrage** (Guijarro-Ordóñez, Pelger & Zanotti, [`arXiv:2106.04028`](https://arxiv.org/abs/2106.04028)) on Indian equities from **2000–2025** (`in_top_1000` universe, OOS **2005–2025**), covering **Phases 0–6** end-to-end: point-in-time NSE + IIMA data pipeline, rolling GPU training up to **Causal CNN + Transformer**, **Phase 5** alpha regressions / bootstrap tests / India-specific F&O & capacity realism, and **Phase 6** systematic ablations.
 
 ---
 
@@ -18,6 +18,9 @@ Implementation and empirical evaluation of **Deep Learning Statistical Arbitrage
    - **Phase 2 Baselines:** OU stateful thresholding ([`signals/ou.py`](signals/ou.py)), OU linear, and analytical/ridge Fourier ([`signals/fourier.py`](signals/fourier.py)).
    - **Phase 3 End-to-End Neural Models:** Trainable Fourier (`fourier_p3`), Feed-Forward Network ([`signals/ffn.py`](signals/ffn.py)), and 1-D CNN ([`signals/cnn.py`](signals/cnn.py)).
    - **Phase 4 Hybrid Sequence Model:** Causal 1-D CNN + Transformer Encoder ([`signals/cnn_transformer.py`](signals/cnn_transformer.py)) with time-axis `LayerNorm`, excursion amplitude & volatility preservation (`x_last`, `x_std`), unnormalised MLP readout, and AMP rolling 4y-train / val / 1y-test training across 3 random seeds.
+5. **Evaluation, India Realism & Ablations ([`eval/`](eval/), [`scripts/run_phase5_evaluation.py`](scripts/run_phase5_evaluation.py), [`scripts/run_phase6_ablations.py`](scripts/run_phase6_ablations.py))**
+   - **Phase 5:** Newey–West 5-lag HAC alpha regressions (`IIMA_4F` & `PCA_5`), subperiods, volatility regimes, circular block-bootstrap significance tests, realistic India cost schedule (`7.40 bps` blended L/S), F&O-restricted shorting, ₹50 Cr / ₹250 Cr capacity caps, long-only leg, and liquidity buckets.
+   - **Phase 6:** Full Slide-16 ablations across factor models, lookback $L$, residual window $W$, universe size (`300/500/1000`), objectives (`Sharpe` vs `Mean-Variance`), training windows (`2/4/6y`), next-day open execution, architecture depth/width, and residual + lagged volume channels.
 
 ---
 
@@ -66,6 +69,12 @@ python -m scripts.run_phase3_models --universe in_top_1000
 
 # Phase 4: Causal CNN + Transformer
 python -m scripts.run_phase4_models --universe in_top_1000
+
+# Phase 5: Evaluation tables, Newey-West alpha, bootstrap CIs & India variants
+python -m scripts.run_phase5_evaluation --universe in_top_1000
+
+# Phase 6: Slide-16 ablations & robustness (or run dual-GPU Kaggle runner)
+python -m scripts.run_phase6_ablations --run-neural-ablations
 ```
 
 ---
@@ -88,10 +97,14 @@ Full per-model diagnostics (`Ann Mean`, `Ann Vol`, `Max DD`, `Hit Rate`, `Turnov
 - [`reports/phase2_summary.md`](reports/phase2_summary.md)
 - [`reports/phase3_summary.md`](reports/phase3_summary.md) & [`reports/phase3_results.csv`](reports/phase3_results.csv)
 - [`reports/phase4_summary.md`](reports/phase4_summary.md) & [`reports/phase4_results.csv`](reports/phase4_results.csv)
+- [`reports/phase5_summary.md`](reports/phase5_summary.md) & [`reports/phase5_india_variants_combined.csv`](reports/phase5_india_variants_combined.csv)
+- [`reports/phase6_summary.md`](reports/phase6_summary.md) & [`reports/phase6_ablations.csv`](reports/phase6_ablations.csv)
+- [`reports/final_report.md`](reports/final_report.md) *(complete Phase 0–6 synthesis)*
 
 ### Kaggle Notebooks (`GPU T4 x2`)
 - **Phase 3 (Fourier P3, FFN & CNN):** [`lopure/dlsa-india-phase3` (v8)](https://www.kaggle.com/code/lopure/dlsa-india-phase3)
 - **Phase 4 (Causal CNN + Transformer):** [`lopure/dlsa-india-phase4-v5` (v1)](https://www.kaggle.com/code/lopure/dlsa-india-phase4-v5)
+- **Phase 5 & 6 (Neural India Variants + Full Ablations):** [`lopure/dlsa-india-phase5-6-fast` (v1)](https://www.kaggle.com/code/lopure/dlsa-india-phase5-6-fast)
 
 ### Leakage & Sanity Checks
 - **Phase 2** (`iima_4f + ou_stateful_threshold`, 5 shuffled-return permutations): mean Sharpe = **`-0.1446`**

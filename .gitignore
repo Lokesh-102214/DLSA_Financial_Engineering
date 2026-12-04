@@ -1,5 +1,6 @@
 # Data & artifacts
 dataset/
+reports/*.npy
 *.parquet
 *.zip
 *.csv

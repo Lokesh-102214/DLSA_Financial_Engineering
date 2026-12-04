@@ -7,8 +7,8 @@ import torch
 import torch.nn as nn
 
 from portfolio.core import (
+    compute_portfolio_loss,
     compute_portfolio_returns_torch,
-    negative_sharpe_loss,
     normalise_weights,
 )
 
@@ -66,6 +66,8 @@ def train_fourier_window(
     lr: float = 5e-3,
     weight_decay: float = 1e-3,
     cost_bps: float = 0.0,
+    loss_type: str = "sharpe",
+    turnover_lambda: float = 0.0,
     dollar_neutral: bool = False,
     batch_days: int = 128,
     seed: int = 42,
@@ -110,10 +112,15 @@ def train_fourier_window(
             raw_sig = model.linear(f_b).squeeze(-1)
             raw_sig = torch.where(v_b, raw_sig, torch.zeros_like(raw_sig))
             w = normalise_weights(raw_sig, v_b, dollar_neutral=dollar_neutral)
-            _, net_ret, _ = compute_portfolio_returns_torch(
+            _, net_ret, turn = compute_portfolio_returns_torch(
                 w, r_b, cost_bps=cost_bps, prev_weights=prev_w
             )
-            loss = negative_sharpe_loss(net_ret)
+            loss = compute_portfolio_loss(
+                net_ret,
+                turn,
+                loss_type=loss_type,
+                turnover_lambda=turnover_lambda,
+            )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()

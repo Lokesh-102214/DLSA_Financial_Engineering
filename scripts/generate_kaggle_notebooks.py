@@ -9,7 +9,7 @@ import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-INCLUDE_DIRS = ("configs", "data", "factors", "residuals", "signals", "portfolio", "train", "scripts")
+INCLUDE_DIRS = ("configs", "data", "factors", "residuals", "signals", "portfolio", "train", "eval", "scripts")
 
 
 def _pack_repo_b64() -> str:
@@ -309,6 +309,13 @@ print(f"Total Phase 3 runtime: {time.monotonic() - t_global:.1f}s")
 
     nb_p3 = _make_notebook([_code_cell(bootstrap_cell), _code_cell(phase3_cell)], gpu=True, internet=False)
     (out_dir / "kaggle_phase3.ipynb").write_text(json.dumps(nb_p3), encoding="utf-8")
+
+    phase5_6_cell = """import subprocess, sys
+subprocess.check_call([sys.executable, "-m", "scripts.run_phase5_evaluation"])
+subprocess.check_call([sys.executable, "-m", "scripts.run_phase6_ablations", "--run-neural-ablations", "--device", "cuda"])
+"""
+    nb_p56 = _make_notebook([_code_cell(bootstrap_cell), _code_cell(phase5_6_cell)], gpu=True, internet=False)
+    (out_dir / "kaggle_phase5_6.ipynb").write_text(json.dumps(nb_p56), encoding="utf-8")
     print(f"Generated notebooks in {out_dir}")
 
 

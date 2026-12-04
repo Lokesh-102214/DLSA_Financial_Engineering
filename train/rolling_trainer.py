@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -59,7 +60,7 @@ def _eval_window_sharpe(
 ) -> tuple[float, np.ndarray]:
     """Run inference over consecutive days, returning net Sharpe and raw signals."""
     model.eval()
-    T_w, N, _ = paths.shape
+    T_w, N = paths.shape[:2]
     sig_out = np.zeros((T_w, N), dtype=np.float32)
     w_chunks: list[torch.Tensor] = []
 
@@ -118,7 +119,33 @@ def train_single_fold(
 
     # Preload fold tensors onto GPU once when running on CUDA to eliminate per-epoch PCIe copies
     preload_gpu = device.type == "cuda"
-    if preload_gpu:
+    use_preext = bool(preload_gpu and hasattr(model, "forward_preextracted"))
+    center_path = bool(getattr(model, "center_path", True))
+
+    def _preextract(p_arr: np.ndarray, v_arr: np.ndarray, r_arr: np.ndarray, idx_sel: np.ndarray | None = None) -> list:
+        src_idx = np.arange(len(p_arr)) if idx_sel is None else idx_sel
+        batches = []
+        for st in range(0, len(src_idx), cfg.batch_days):
+            en = min(st + cfg.batch_days, len(src_idx))
+            b_idx = src_idx[st:en]
+            p_b = torch.from_numpy(np.ascontiguousarray(p_arr[b_idx], dtype=np.float32)).to(device)
+            v_b = torch.from_numpy(np.ascontiguousarray(v_arr[b_idx], dtype=bool)).to(device)
+            r_b = torch.from_numpy(np.ascontiguousarray(r_arr[b_idx], dtype=np.float32)).to(device)
+            x = p_b.unsqueeze(2) if p_b.dim() == 3 else p_b
+            if center_path:
+                x = x - x.mean(dim=-1, keepdim=True)
+            B_b, N_b, C_b, L_b = x.shape
+            idx_act = torch.nonzero(v_b.reshape(-1), as_tuple=False).squeeze(-1)
+            x_act = x.reshape(B_b * N_b, C_b, L_b).index_select(0, idx_act)
+            del p_b, x
+            batches.append((x_act, idx_act, v_b, r_b, B_b, N_b))
+        return batches
+
+    if use_preext:
+        tr_pre_batches = _preextract(paths_tr, valid_tr, fwd_ret_tr, active_idx)
+        val_active_idx = np.flatnonzero(valid_val.any(axis=1))
+        val_pre_batches = _preextract(paths_val, valid_val, fwd_ret_val, val_active_idx)
+    elif preload_gpu:
         p_tr_dev = torch.from_numpy(np.ascontiguousarray(paths_tr[active_idx], dtype=np.float32)).to(device)
         v_tr_dev = torch.from_numpy(np.ascontiguousarray(valid_tr[active_idx], dtype=bool)).to(device)
         r_tr_dev = torch.from_numpy(np.ascontiguousarray(fwd_ret_tr[active_idx], dtype=np.float32)).to(device)
@@ -131,44 +158,84 @@ def train_single_fold(
         prev_w: torch.Tensor | None = None
         prev_r: torch.Tensor | None = None
 
-        for start in range(0, len(active_idx), cfg.batch_days):
-            end = min(start + cfg.batch_days, len(active_idx))
-            if preload_gpu:
-                p_b = p_tr_dev[start:end]
-                v_b = v_tr_dev[start:end]
-                r_b = r_tr_dev[start:end]
-            else:
-                idx_b = active_idx[start:end]
-                p_b = torch.from_numpy(np.ascontiguousarray(paths_tr[idx_b], dtype=np.float32)).to(device)
-                v_b = torch.from_numpy(np.ascontiguousarray(valid_tr[idx_b], dtype=bool)).to(device)
-                r_b = torch.from_numpy(np.ascontiguousarray(fwd_ret_tr[idx_b], dtype=np.float32)).to(device)
+        if use_preext:
+            for x_act, idx_act, v_b, r_b, B_b, N_b in tr_pre_batches:
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", enabled=amp_enabled):
+                    raw_sig = model.forward_preextracted(x_act, idx_act, B_b, N_b)
+                w = normalise_weights(raw_sig.float(), v_b, dollar_neutral=cfg.dollar_neutral)
+                _, net_ret, turn = compute_portfolio_returns_torch(
+                    w, r_b, cost_bps=cfg.cost_bps, prev_weights=prev_w, prev_returns=prev_r
+                )
+                loss = compute_portfolio_loss(
+                    net_ret, turn, loss_type=cfg.loss_type, turnover_lambda=cfg.turnover_lambda
+                )
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+                prev_w = w[-1].detach().float()
+                prev_r = r_b[-1].detach().float()
+        else:
+            for start in range(0, len(active_idx), cfg.batch_days):
+                end = min(start + cfg.batch_days, len(active_idx))
+                if preload_gpu:
+                    p_b = p_tr_dev[start:end]
+                    v_b = v_tr_dev[start:end]
+                    r_b = r_tr_dev[start:end]
+                else:
+                    idx_b = active_idx[start:end]
+                    p_b = torch.from_numpy(np.ascontiguousarray(paths_tr[idx_b], dtype=np.float32)).to(device)
+                    v_b = torch.from_numpy(np.ascontiguousarray(valid_tr[idx_b], dtype=bool)).to(device)
+                    r_b = torch.from_numpy(np.ascontiguousarray(fwd_ret_tr[idx_b], dtype=np.float32)).to(device)
 
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", enabled=amp_enabled):
-                raw_sig = model(p_b, v_b)
-            w = normalise_weights(raw_sig.float(), v_b, dollar_neutral=cfg.dollar_neutral)
-            _, net_ret, turn = compute_portfolio_returns_torch(
-                w, r_b, cost_bps=cfg.cost_bps, prev_weights=prev_w, prev_returns=prev_r
-            )
-            loss = compute_portfolio_loss(
-                net_ret,
-                turn,
-                loss_type=cfg.loss_type,
-                turnover_lambda=cfg.turnover_lambda,
-            )
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", enabled=amp_enabled):
+                    raw_sig = model(p_b, v_b)
+                w = normalise_weights(raw_sig.float(), v_b, dollar_neutral=cfg.dollar_neutral)
+                _, net_ret, turn = compute_portfolio_returns_torch(
+                    w, r_b, cost_bps=cfg.cost_bps, prev_weights=prev_w, prev_returns=prev_r
+                )
+                loss = compute_portfolio_loss(
+                    net_ret,
+                    turn,
+                    loss_type=cfg.loss_type,
+                    turnover_lambda=cfg.turnover_lambda,
+                )
 
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-            scaler.step(optimizer)
-            scaler.update()
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
 
-            prev_w = w[-1].detach().float()
-            prev_r = r_b[-1].detach().float()
+                prev_w = w[-1].detach().float()
+                prev_r = r_b[-1].detach().float()
 
         scheduler.step()
 
-        if preload_gpu:
+        if use_preext:
+            model.eval()
+            with torch.no_grad():
+                if not val_pre_batches:
+                    val_sharpe = 0.0
+                else:
+                    val_w_chunks, val_r_chunks = [], []
+                    for x_act, idx_act, v_b, r_b, B_b, N_b in val_pre_batches:
+                        with torch.amp.autocast("cuda", enabled=amp_enabled):
+                            v_raw = model.forward_preextracted(x_act, idx_act, B_b, N_b)
+                        val_w_chunks.append(normalise_weights(v_raw.float(), v_b, dollar_neutral=cfg.dollar_neutral))
+                        val_r_chunks.append(r_b)
+                    val_w_all = torch.cat(val_w_chunks, dim=0)
+                    val_r_all = torch.cat(val_r_chunks, dim=0)
+                    _, val_net_act, _ = compute_portfolio_returns_torch(val_w_all, val_r_all, cost_bps=cfg.cost_bps)
+                    if len(val_net_act) < 5:
+                        val_sharpe = 0.0
+                    else:
+                        v_std = float(val_net_act.std(unbiased=False).item())
+                        val_sharpe = float((val_net_act.mean().item() / max(v_std, 1e-8)) * np.sqrt(252.0))
+        elif preload_gpu:
             model.eval()
             with torch.no_grad():
                 val_w_chunks = []
@@ -199,9 +266,34 @@ def train_single_fold(
 
     model.load_state_dict(best_state)
     model.eval()
-    if preload_gpu:
+    if use_preext:
+        del tr_pre_batches, val_pre_batches
+    elif preload_gpu:
         del p_tr_dev, v_tr_dev, r_tr_dev, p_val_dev, v_val_dev, r_val_dev
     return model, float(best_val_sharpe)
+
+
+def _build_extra_channel_slice(
+    extra_channel: np.ndarray,
+    valid_mask: np.ndarray,
+    t_start: int,
+    t_end: int,
+    lookback: int,
+) -> np.ndarray:
+    """Slice trailing lookback window of an auxiliary (T, N) channel into (B, N, L)."""
+    B = max(0, t_end - t_start)
+    N = extra_channel.shape[1]
+    out = np.zeros((B, N, lookback), dtype=np.float32)
+    if B == 0:
+        return out
+    clean = np.nan_to_num(extra_channel, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    for idx, t in enumerate(range(t_start, t_end)):
+        if t < lookback - 1:
+            continue
+        sl = clean[t - lookback + 1 : t + 1].T  # (N, L)
+        m = valid_mask[idx]
+        out[idx, m] = sl[m]
+    return out
 
 
 def run_rolling_oos_experiment(
@@ -213,8 +305,11 @@ def run_rolling_oos_experiment(
     cfg: FoldTrainConfig,
     cum_paths_memmap: np.ndarray | None = None,
     path_valid_memmap: np.ndarray | None = None,
+    extra_channel: np.ndarray | None = None,
+    pnl_returns: np.ndarray | None = None,
     checkpoint_dir: str | Path | None = None,
     device: str | torch.device = "auto",
+    progress_label: str = "",
 ) -> dict:
     """Run rolling 4y-train / val / 1y-test OOS evaluation with multi-seed ensembling."""
     if isinstance(device, str):
@@ -222,6 +317,7 @@ def run_rolling_oos_experiment(
     else:
         dev = device
 
+    fwd_source = residuals if pnl_returns is None else pnl_returns
     years = pd.to_datetime(dates).year
     T, N = residuals.shape
     oos_years = sorted(int(y) for y in np.unique(years) if y >= cfg.first_oos_year)
@@ -236,6 +332,7 @@ def run_rolling_oos_experiment(
         ckpt_root.mkdir(parents=True, exist_ok=True)
 
     for yr in oos_years:
+        t_fold = time.perf_counter()
         tr_win_idx = np.where((years >= yr - cfg.train_years) & (years < yr))[0]
         te_idx = np.where(years == yr)[0]
         if len(tr_win_idx) < 200 or len(te_idx) == 0:
@@ -252,16 +349,20 @@ def run_rolling_oos_experiment(
             if cum_paths_memmap is not None and path_valid_memmap is not None:
                 p = np.asarray(cum_paths_memmap[s:e], dtype=np.float32)
                 v = np.asarray(path_valid_memmap[s:e], dtype=bool) & universe_mask[s:e]
-                return p, v
-            p, pv = build_cumulative_paths_slice(residuals, res_valid, s, e, lookback=cfg.lookback)
-            return p, (pv & universe_mask[s:e])
+            else:
+                p, pv = build_cumulative_paths_slice(residuals, res_valid, s, e, lookback=cfg.lookback)
+                v = pv & universe_mask[s:e]
+            if extra_channel is not None:
+                ch2 = _build_extra_channel_slice(extra_channel, v, s, e, lookback=cfg.lookback)
+                p = np.stack([p, ch2], axis=2)  # (B, N, 2, L)
+            return p, v
 
         p_tr, v_tr = _get_slice(tr_start, tr_end)
         p_val, v_val = _get_slice(val_start, val_end)
         p_te, v_te = _get_slice(te_start, te_end)
 
-        r_tr = residuals[tr_start + 1 : tr_end + 1]
-        r_val = residuals[val_start + 1 : val_end + 1]
+        r_tr = fwd_source[tr_start + 1 : tr_end + 1]
+        r_val = fwd_source[val_start + 1 : val_end + 1]
 
         fold_seed_sigs = []
         fold_val_sharpes = []
@@ -283,7 +384,7 @@ def run_rolling_oos_experiment(
                 model,
                 p_te,
                 v_te,
-                residuals[te_start + 1 : te_end + 1] if te_end < T else np.zeros_like(residuals[te_start:te_end]),
+                fwd_source[te_start + 1 : te_end + 1] if te_end < T else np.zeros_like(fwd_source[te_start:te_end]),
                 cfg.cost_bps,
                 cfg.dollar_neutral,
                 dev,
@@ -299,7 +400,14 @@ def run_rolling_oos_experiment(
 
         ensemble_sig[te_start:te_end] = np.mean(fold_seed_sigs, axis=0)
         ensemble_mask[te_start:te_end] = v_te
-        fold_logs.append({"year": yr, "mean_val_sharpe": float(np.mean(fold_val_sharpes)), "n_test_days": int(te_end - te_start)})
+        te_r_slice = fwd_source[te_start + 1 : te_end + 1] if te_end < T else np.vstack([fwd_source[te_start + 1 : T], np.zeros((1, N), dtype=fwd_source.dtype)])
+        te_sr = backtest_signals(ensemble_sig[te_start:te_end], v_te, te_r_slice, cost_bps=cfg.cost_bps, dollar_neutral=cfg.dollar_neutral).sharpe
+        fold_logs.append({"year": yr, "mean_val_sharpe": float(np.mean(fold_val_sharpes)), "test_sharpe": float(te_sr), "n_test_days": int(te_end - te_start)})
+        if progress_label:
+            print(
+                f"  [{progress_label}] yr={yr} ({time.perf_counter() - t_fold:.1f}s) | val_sr={np.mean(fold_val_sharpes):.3f} | te_sr={te_sr:.3f}",
+                flush=True,
+            )
 
     oos_idx = np.where(years >= cfg.first_oos_year)[0]
     oos_start, oos_end = int(oos_idx[0]), int(oos_idx[-1])
@@ -309,7 +417,7 @@ def run_rolling_oos_experiment(
         reports_by_cost[f"{int(bps)}bps"] = backtest_signals(
             ensemble_sig[oos_start:oos_end],
             ensemble_mask[oos_start:oos_end],
-            residuals[oos_start + 1 : oos_end + 1],
+            fwd_source[oos_start + 1 : oos_end + 1],
             cost_bps=bps,
             dollar_neutral=cfg.dollar_neutral,
         )
@@ -319,7 +427,7 @@ def run_rolling_oos_experiment(
         rep_s = backtest_signals(
             seed_sigs[s][oos_start:oos_end],
             ensemble_mask[oos_start:oos_end],
-            residuals[oos_start + 1 : oos_end + 1],
+            fwd_source[oos_start + 1 : oos_end + 1],
             cost_bps=cfg.cost_bps,
             dollar_neutral=cfg.dollar_neutral,
         )
